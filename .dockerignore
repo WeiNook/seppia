@@ -1,0 +1,21 @@
+# Build context for `docker build -f package/Dockerfile .`
+.git
+.gitignore
+.github
+build
+build-cpu
+build-*
+dist
+stage
+work
+results
+package/*.zip
+package/*.tar.gz
+package/*.txt
+*.o
+*.a
+*.nsys-rep
+*.sqlite
+.env
+__pycache__
+*.pyc

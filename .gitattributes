@@ -1,0 +1,9 @@
+# Keep containers/CI byte-exact: CRLF in a Dockerfile breaks `\` line continuations,
+# and CRLF in workflow scripts breaks bash on Linux runners.
+*.sh        text eol=lf
+*.yml       text eol=lf
+*.yaml      text eol=lf
+Dockerfile  text eol=lf
+.dockerignore text eol=lf
+*.ps1       text eol=crlf
+*.psm1      text eol=crlf
