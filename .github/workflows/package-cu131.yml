@@ -294,10 +294,22 @@ jobs:
 
           tar -czf "${PACKAGE_DIR}/seppia-linux-x86_64-${CUDA_TAG}.tar.gz" \
             -C "${PACKAGE_DIR}" "seppia-linux-x86_64-${CUDA_TAG}"
-          tar -tzf "${PACKAGE_DIR}/seppia-linux-x86_64-${CUDA_TAG}.tar.gz" |
-            grep -qx "seppia-linux-x86_64-${CUDA_TAG}/bin/seppia"
-          rm -rf "${stage}"
+          # List into a file instead of piping into `grep -q`: grep closes the
+          # pipe on its first match, and under `pipefail` tar then dies with
+          # "tar: stdout: write error".
+          tar -tzf "${PACKAGE_DIR}/seppia-linux-x86_64-${CUDA_TAG}.tar.gz" > "${stage}.list"
+          for entry in bin/seppia lib/libcudart.so.13 lib/libcublasLt.so.13 LICENSE; do
+            if ! grep -qx "seppia-linux-x86_64-${CUDA_TAG}/${entry}" "${stage}.list"; then
+              echo "ERROR: ${entry} missing from the tarball:" >&2
+              cat "${stage}.list" >&2
+              exit 1
+            fi
+          done
+          rm -rf "${stage}" "${stage}.list"
 
+          # Drop the build cache before writing the multi-GB image archive.
+          docker builder prune -af >/dev/null 2>&1 || true
+          df -h / | tail -1
           docker save "seppia:${CUDA_TAG}" | gzip -1 > "${PACKAGE_DIR}/seppia-linux-docker-${CUDA_TAG}.tar.gz"
 
           {
