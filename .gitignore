@@ -14,3 +14,8 @@ work/
 results/*/*.log
 results/S0-01/ingine_draft_shortlist.bin
 .env
+# CUDA 13.1 packaging: only the Dockerfile and notes are tracked, build outputs are not.
+/package/*
+!/package/Dockerfile
+!/package/README.md
+

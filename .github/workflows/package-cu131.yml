@@ -1,0 +1,414 @@
+name: Package CUDA 13.1 (Windows + Linux Docker)
+
+# Builds the cu131 deliverables and drops every artifact into ./package:
+#   package/seppia-windows-x86_64-cu131.zip      Windows x86_64 fatbin + CUDA 13.1 runtime DLLs
+#   package/seppia-linux-x86_64-cu131.tar.gz     Linux x86_64 fatbin extracted from the image
+#   package/seppia-linux-docker-cu131.tar.gz     `docker load`-able image archive
+#   package/SHA256SUMS.txt / MANIFEST.txt        checksums + build provenance
+#
+# Trigger manually from the Actions tab (Run workflow), or push a `v*-cu131` tag.
+
+on:
+  workflow_dispatch:
+    inputs:
+      push_ghcr:
+        description: "Also push the image to GHCR (ghcr.io/<owner>/<repo>:cu131)"
+        type: boolean
+        default: false
+      publish_release:
+        description: "Attach ./package to a GitHub Release (only effective on a v* tag)"
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*-cu131"
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: package-cu131-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CUDA_TAG: cu131
+  CUDA_TOOLKIT: "13.1"
+  CUDA_ARCHS: "86;89;120"
+  CUDA_WINDOWS_INSTALLER: "https://developer.download.nvidia.com/compute/cuda/13.1.1/network_installers/cuda_13.1.1_windows_network.exe"
+  PACKAGE_DIR: package
+
+jobs:
+  windows:
+    name: Windows x86_64 package (CUDA 13.1)
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          foreach ($dir in @("C:\Program Files\Android", "C:\Program Files\dotnet", "C:\hostedtoolcache")) {
+            if (Test-Path $dir) { Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue }
+          }
+          Get-PSDrive C | Select-Object Used, Free | Format-List
+
+      - name: Install CUDA 13.1.1 toolkit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+
+          $installer = Join-Path $env:RUNNER_TEMP "cuda_13.1.1_windows_network.exe"
+          curl.exe -fsSL --retry 5 --retry-delay 5 "$env:CUDA_WINDOWS_INSTALLER" -o $installer
+          if (-not (Test-Path $installer)) { throw "failed to download the CUDA 13.1.1 network installer" }
+
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1"
+          $nvcc = Join-Path $cudaPath "bin\nvcc.exe"
+          $cublasLib = Join-Path $cudaPath "lib\x64\cublasLt.lib"
+
+          function Install-Cuda([string]$InstallerArgs) {
+            Write-Host "cuda installer: $InstallerArgs"
+            $p = Start-Process -FilePath $installer -ArgumentList $InstallerArgs -Wait -PassThru
+            return $p.ExitCode
+          }
+
+          # Component names mirror the cu134 release job, retargeted to 13.1. The
+          # second attempt drops crt/nvvm in case one of those names moved.
+          $attempts = @(
+            "-s nvcc_13.1 crt_13.1 nvvm_13.1 cudart_13.1 cublas_13.1 cublas_dev_13.1",
+            "-s nvcc_13.1 cudart_13.1 cublas_13.1 cublas_dev_13.1"
+          )
+          $exitCode = -1
+          foreach ($installerArgs in $attempts) {
+            $exitCode = Install-Cuda $installerArgs
+            if ((Test-Path $nvcc) -and (Test-Path $cublasLib)) { break }
+            Write-Warning "install attempt (exit $exitCode) left nvcc/cublasLt incomplete, retrying"
+          }
+          if (-not (Test-Path $nvcc)) {
+            throw "nvcc.exe missing at $nvcc after CUDA 13.1.1 install (last installer exit $exitCode)"
+          }
+          if (-not (Test-Path $cublasLib)) {
+            throw "cublasLt.lib missing at $cublasLib after CUDA 13.1.1 install (last installer exit $exitCode)"
+          }
+
+          & $nvcc --version
+          if ($LASTEXITCODE -ne 0) { throw "nvcc --version failed" }
+
+          # CUDA 13 moved the 64-bit runtime DLLs to bin\x64; keep a bin fallback.
+          $dllDir = @("$cudaPath\bin\x64", "$cudaPath\bin") |
+            Where-Object { Test-Path (Join-Path $_ "cudart64_13.dll") } |
+            Select-Object -First 1
+          if (-not $dllDir) { throw "cudart64_13.dll not found under $cudaPath (checked bin\x64 and bin)" }
+          Write-Host "CUDA 13.1 runtime DLLs: $dllDir"
+
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDACXX=$nvcc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SEPPIA_CUDA_DLL_DIR=$dllDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          if ($dllDir -ne "$cudaPath\bin") {
+            $dllDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+
+      - name: Set up MSVC 2022 (x64)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure CMake
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Tests stay off: there is no GPU on the runner, and ci.yml already
+          # covers the CPU suite. This job only has to produce the package.
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=cl \
+            -DCMAKE_CXX_COMPILER=cl \
+            -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
+            -DSEPPIA_ENABLE_CUDA=ON \
+            -DSEPPIA_BUILD_TESTS=OFF \
+            -DSEPPIA_BUILD_CLI=ON
+
+      - name: Build CLI
+        shell: bash
+        run: cmake --build build --parallel
+
+      - name: Stage, verify and package (cu131)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path $env:PACKAGE_DIR | Out-Null
+
+          cmake --install build --prefix stage
+          if ($LASTEXITCODE -ne 0) { throw "cmake --install failed" }
+          if (-not (Test-Path "stage\bin\seppia.exe")) { throw "stage\bin\seppia.exe missing after install" }
+
+          foreach ($dll in @("cudart64_13.dll", "cublasLt64_13.dll")) {
+            $src = Join-Path $env:SEPPIA_CUDA_DLL_DIR $dll
+            if (-not (Test-Path $src)) { throw "missing $dll in $env:SEPPIA_CUDA_DLL_DIR" }
+            Copy-Item $src stage\bin\
+          }
+
+          $help = (& .\stage\bin\seppia.exe --help 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $help -notmatch "usage:") {
+            throw "seppia.exe --help failed (exit $LASTEXITCODE)"
+          }
+
+          $doctorText = (& .\stage\bin\seppia.exe doctor --json 2>&1 | Out-String)
+          Write-Host $doctorText
+          if ($LASTEXITCODE -ne 0) { throw "seppia.exe doctor --json failed" }
+          $doctor = $doctorText | ConvertFrom-Json
+          if ($doctor.build.cuda_toolkit -ne "$env:CUDA_TOOLKIT") {
+            throw "expected build.cuda_toolkit=$env:CUDA_TOOLKIT, got '$($doctor.build.cuda_toolkit)'"
+          }
+          # CUDA 13.1 predates the 13.4 ptxas fix, so seppia compiles L2 hints off.
+          if ($doctor.build.l2_hints) {
+            throw "expected build.l2_hints=false on CUDA 13.1 (L2 hints need 13.4+)"
+          }
+          Write-Host "build.l2_hints_reason: $($doctor.build.l2_hints_reason)"
+
+          $zip = Join-Path (Resolve-Path $env:PACKAGE_DIR) "seppia-windows-x86_64-cu131.zip"
+          $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+          Push-Location stage
+          try {
+            if (Test-Path $sevenZip) {
+              & $sevenZip a -tzip -mx=5 $zip bin LICENSE THIRD_PARTY_NOTICES.txt | Out-Null
+            } else {
+              Compress-Archive -Path bin, LICENSE, THIRD_PARTY_NOTICES.txt -DestinationPath $zip -Force
+            }
+          } finally {
+            Pop-Location
+          }
+          if (-not (Test-Path $zip)) { throw "failed to create $zip" }
+
+          # Re-extract the archive and run it, so a broken zip layout fails here
+          # instead of on a user's machine.
+          $verify = Join-Path $env:RUNNER_TEMP "package-verify"
+          Remove-Item -Recurse -Force $verify -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $verify | Out-Null
+          & tar.exe -xf $zip -C $verify
+          $zipHelp = (& "$verify\bin\seppia.exe" --help 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $zipHelp -notmatch "usage:") {
+            throw "packaged seppia.exe --help failed (exit $LASTEXITCODE)"
+          }
+          foreach ($required in @("bin\seppia.exe", "bin\cudart64_13.dll", "bin\cublasLt64_13.dll", "LICENSE", "THIRD_PARTY_NOTICES.txt")) {
+            if (-not (Test-Path (Join-Path $verify $required))) { throw "archive is missing $required" }
+          }
+
+          $manifest = @"
+          seppia - Windows x86_64 package (CUDA 13.1 / cu131)
+          built:            $(Get-Date -Format o)
+          commit:           $env:GITHUB_SHA
+          run:              $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID
+          cuda toolkit:     $($doctor.build.cuda_toolkit)
+          l2_hints:         $($doctor.build.l2_hints) ($($doctor.build.l2_hints_reason))
+          fatbin:           sm_86, sm_89, sm_120
+          archive:          seppia-windows-x86_64-cu131.zip
+          contents:         bin\seppia.exe, bin\cudart64_13.dll, bin\cublasLt64_13.dll,
+                            LICENSE, THIRD_PARTY_NOTICES.txt
+          driver:           NVIDIA R580+ (CUDA 13.x driver) recommended
+          "@
+          Set-Content -Path (Join-Path $env:PACKAGE_DIR "MANIFEST-windows-cu131.txt") -Value $manifest -Encoding utf8
+
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  seppia-windows-x86_64-cu131.zip" |
+            Set-Content -Path (Join-Path $env:PACKAGE_DIR "SHA256SUMS-windows.txt") -Encoding ascii
+
+          Get-ChildItem $env:PACKAGE_DIR | Select-Object Name, Length | Format-Table
+
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-windows-cu131
+          path: package/*
+          if-no-files-found: error
+          compression-level: 0
+
+  linux-docker:
+    name: Linux Docker image (CUDA 13.1 runtime)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space (image is ~3.4 GB compressed base + build tree)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/share/swift || true
+          docker system prune -af --volumes || true
+          df -h /
+
+      - name: Build image
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DOCKER_BUILDKIT=1
+          docker build \
+            --file "${PACKAGE_DIR}/Dockerfile" \
+            --build-arg CUDA_VERSION=13.1.0 \
+            --build-arg CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
+            --tag "seppia:${CUDA_TAG}" \
+            --tag "seppia:${CUDA_TOOLKIT}" \
+            .
+          docker image ls seppia
+
+      - name: Smoke test image (no GPU required for --version/--help/doctor)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${PACKAGE_DIR}"
+          docker run --rm "seppia:${CUDA_TAG}" --version
+          docker run --rm "seppia:${CUDA_TAG}" --help | grep -q "usage:"
+          docker run --rm "seppia:${CUDA_TAG}" doctor --json | tee "${PACKAGE_DIR}/docker-doctor.json"
+          grep -q '"cuda_toolkit": "13.1"' "${PACKAGE_DIR}/docker-doctor.json"
+          grep -q '"l2_hints": false' "${PACKAGE_DIR}/docker-doctor.json"
+          docker image inspect "seppia:${CUDA_TAG}" > "${PACKAGE_DIR}/docker-image-inspect.json"
+
+      - name: Export image archive and native Linux package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${PACKAGE_DIR}"
+          stage="${PACKAGE_DIR}/seppia-linux-x86_64-${CUDA_TAG}"
+
+          container=$(docker create "seppia:${CUDA_TAG}")
+          docker cp "${container}:/opt/seppia/." "${stage}/"
+          # Bundle the CUDA 13 runtime pieces so the tarball only needs a driver
+          # (same split as release.yml: cudart + cublasLt, no cublas).
+          mkdir -p "${stage}/lib"
+          docker cp -L "${container}:/usr/local/cuda/lib64/libcudart.so.13" "${stage}/lib/"
+          docker cp -L "${container}:/usr/local/cuda/lib64/libcublasLt.so.13" "${stage}/lib/"
+          docker rm "${container}" >/dev/null
+
+          tar -czf "${PACKAGE_DIR}/seppia-linux-x86_64-${CUDA_TAG}.tar.gz" \
+            -C "${PACKAGE_DIR}" "seppia-linux-x86_64-${CUDA_TAG}"
+          tar -tzf "${PACKAGE_DIR}/seppia-linux-x86_64-${CUDA_TAG}.tar.gz" |
+            grep -qx "seppia-linux-x86_64-${CUDA_TAG}/bin/seppia"
+          rm -rf "${stage}"
+
+          docker save "seppia:${CUDA_TAG}" | gzip -1 > "${PACKAGE_DIR}/seppia-linux-docker-${CUDA_TAG}.tar.gz"
+
+          {
+            echo "seppia - Linux Docker image (CUDA 13.1 / ${CUDA_TAG})"
+            echo "built:            $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "commit:           ${GITHUB_SHA}"
+            echo "run:              ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "base image:       nvidia/cuda:13.1.0-runtime-ubuntu24.04"
+            echo "cuda toolkit:     13.1"
+            echo "l2_hints:         false (needs CUDA 13.4+)"
+            echo "fatbin:           sm_86, sm_89, sm_120"
+            echo "load:             docker load -i seppia-linux-docker-${CUDA_TAG}.tar.gz"
+            echo "run:              docker run --gpus all -p 8003:8003 seppia:${CUDA_TAG} serve MODEL --host 0.0.0.0 --port 8003"
+          } > "${PACKAGE_DIR}/MANIFEST-linux-docker-${CUDA_TAG}.txt"
+
+          ls -lh "${PACKAGE_DIR}"
+
+      - name: Push image to GHCR
+        if: ${{ inputs.push_ghcr }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${CUDA_TAG}"
+          echo "${{ secrets.GITHUB_TOKEN }}" |
+            docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+          docker tag "seppia:${CUDA_TAG}" "${image}"
+          docker push "${image}"
+          echo "Pushed \`${image}\`" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-linux-docker-cu131
+          path: |
+            package/seppia-linux-x86_64-cu131.tar.gz
+            package/seppia-linux-docker-cu131.tar.gz
+            package/docker-image-inspect.json
+            package/docker-doctor.json
+            package/MANIFEST-linux-docker-cu131.txt
+          if-no-files-found: error
+          compression-level: 0
+
+  package:
+    name: Collect package (checksums + manifest)
+    needs: [windows, linux-docker]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: package
+          merge-multiple: true
+
+      - name: Write manifest and SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${PACKAGE_DIR}"
+          ls -lh
+
+          {
+            echo "seppia package - CUDA 13.1 (cu131)"
+            echo "commit:      ${GITHUB_SHA}"
+            echo "ref:         ${GITHUB_REF}"
+            echo "run:         ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "fatbin:      sm_86, sm_89, sm_120"
+            echo "cuda:        13.1 (L2 cache hints compiled off - requires CUDA 13.4+)"
+            echo
+            echo "windows:     seppia-windows-x86_64-cu131.zip (bin\\seppia.exe + cudart64_13.dll + cublasLt64_13.dll)"
+            echo "linux:       seppia-linux-x86_64-cu131.tar.gz (bin/seppia + lib/libcudart.so.13 + lib/libcublasLt.so.13 + LICENSE)"
+            echo "docker:      seppia-linux-docker-cu131.tar.gz (docker load, nvidia/cuda:13.1.0-runtime-ubuntu24.04)"
+          } > MANIFEST.txt
+
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Job summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "## seppia cu131 package"
+            echo
+            echo "| file | size |"
+            echo "| --- | --- |"
+            (cd "${PACKAGE_DIR}" && ls -l --block-size=K --time-style=+ | awk 'NR>1 {print "| " $NF " | " $5 " |"}')
+            echo
+            echo "Artifacts are in \`${PACKAGE_DIR}/\` of this run (artifact name: **seppia-cu131-package**)."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload combined package
+        uses: actions/upload-artifact@v4
+        with:
+          name: seppia-cu131-package
+          path: package/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') && (inputs.publish_release || github.event_name == 'push')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: package/*
+          fail_on_unmatched_files: false
+          generate_release_notes: true
+          body: |
+            ### seppia — CUDA 13.1 (`cu131`) package
+
+            - `seppia-windows-x86_64-cu131.zip` — Windows x86_64 fatbin (`sm_86`/`sm_89`/`sm_120`) with `cudart64_13.dll` and `cublasLt64_13.dll` bundled.
+            - `seppia-linux-x86_64-cu131.tar.gz` — Linux x86_64 fatbin (`sm_86`/`sm_89`/`sm_120`) with `libcudart.so.13` and `libcublasLt.so.13` bundled; needs only a CUDA 13.x driver.
+            - `seppia-linux-docker-cu131.tar.gz` — `docker load` this, then `docker run --gpus all -p 8003:8003 seppia:cu131 serve MODEL --host 0.0.0.0 --port 8003` (base `nvidia/cuda:13.1.0-runtime-ubuntu24.04`).
+
+            Built with CUDA 13.1.1. `L2::cache_hint` stays compiled out (seppia enables it from CUDA 13.4+), so the `cu134` build is still the faster option on a 13.4-capable toolchain.
