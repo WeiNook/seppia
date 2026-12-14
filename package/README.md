@@ -50,14 +50,41 @@ The combined artifact is named **`seppia-cu131-package`** on the run page; the s
 ## Linux Docker image
 
 ```bash
+# load the archive produced by the workflow (gzip is auto-detected)
 docker load -i seppia-linux-docker-cu131.tar.gz
+docker run --rm --gpus all seppia:cu131 --version
 
-docker run --gpus all --rm seppia:cu131 --version
-
-docker run --gpus all --rm -p 8003:8003 \
-  -v /path/to/models:/models \
-  seppia:cu131 serve /models/Qwen4-35B-A3B/UD-IQ4_XS --host 0.0.0.0 --port 8003
+# preflight: GPU visible inside the container + model tree complete
+docker run --rm --gpus all -v /srv/models:/models:ro \
+  seppia:cu131 doctor /models/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
 ```
+
+Run the server. **Every path in the command is a container path**, so mount the model tree
+once and refer to it under `/models`:
+
+```bash
+docker run -d --name seppia --restart unless-stopped \
+  --gpus all -p 8003:8003 \
+  -e TZ=Asia/Shanghai \
+  -v /srv/models:/models:ro \
+  -v /srv/seppia-cache:/root/.cache/seppia \
+  seppia:cu131 serve \
+    /models/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+    --host 0.0.0.0 --port 8003 --ctx 32768 --drafter dflash2 \
+    --vision /models/Qwen4-35B-A3B/UD-Q4_K_M/mmproj-BF16.gguf
+```
+
+- `--host 0.0.0.0` is mandatory inside a container: the default `127.0.0.1` is not reachable
+  through `-p`.
+- `--drafter dflash2` discovers `/models/.../UD-Q4_K_M/dflash2` on its own; `--drafter-path`,
+  `--ple-path` and `--vision` must use container paths too.
+- Logs, including `[seppia:perf]` telemetry, go to stderr: `docker logs -f seppia`.
+- `:ro` on the model mount is correct (weights are `mmap`ed read-only); the cache volume keeps
+  `~/.cache/seppia` across restarts. Do not pass `--ple-path` for Qwen4: the n-gram table is
+  already in the checkpoint and a second copy fails with `duplicate tensor`.
+- `--gpus all` needs the NVIDIA Container Toolkit. If it reports "could not select device
+  driver", configure the toolkit or fall back to `--runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all`.
+  Pin one card with `--gpus '"device=0"'`.
 
 The image is `nvidia/cuda:13.1.0-runtime-ubuntu24.04` based: `cudart`, `libcublas` and `libcublasLt` come from the base image, the binary is the only seppia payload at `/opt/seppia/bin/seppia`. Requires the NVIDIA Container Toolkit (`--gpus all`).
 
