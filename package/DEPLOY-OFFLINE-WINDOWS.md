@@ -68,6 +68,11 @@ D:\models\Qwen4-35B-A3B\
 
 - 第二片**必须同目录**，且保持 `-0000N-of-0000M.gguf` 命名，程序才会自动发现；
 - 命名被改过 → 用 `--ple-path <第二片路径>`；
+- 官方 GGUF 里 n-gram 表通常**已经内联在分片里**（`per_layer_token_embd.weight`）。unsloth 另外附带的
+  `engram-Q8_0.gguf` 是同一张表的独立副本：**只要传了 `--ple-path` 就会报
+  `duplicate tensor per_layer_token_embd.weight`**，因为一个 checkpoint 里不允许同名张量出现两次。
+  看到这个报错就去掉 `--ple-path`，用内联的那份；
+- 报错文本里的路径是 bundle 的主路径（第 1 片），**不代表第 1 片损坏**；
 - drafter 默认在 `<模型目录>/dflash2` 或 `<模型路径>-DFlash2` 查找，也可 `--drafter-path`；
 - 视觉要 `mmproj-*.gguf`，用 `--vision <path>`（别名 `--mmproj`）。
 
@@ -202,6 +207,7 @@ Start-ScheduledTask -TaskName 'seppia'
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | `0xc000007b` 或提示缺 `msvcp140.dll` | 缺 VC++ 2015-2022 x64 | 装 `vc_redist.x64.exe`，或把 CRT DLL 拷进 `bin\` |
+| `duplicate tensor per_layer_token_embd.weight` | n-gram 表已内联在分片里，又用 `--ple-path` 指了 `engram-*.gguf` | 去掉 `--ple-path`；报错里的路径是主路径，不代表第 1 片坏了 |
 | 提示找不到 `cublas64_13.dll` | `cublasLt` 的间接依赖未随包 | 从任意 CUDA 13.1 安装目录拷贝 `cublas64_13.dll` 到 `D:\seppia\bin\` |
 | `cudaErrorInsufficientDriver` / driver 版本不足 | 驱动 < R580 | 升级到 CUDA 13.x 驱动 |
 | `no kernel image is available` | 显卡架构不在 fatbin | 换 3090/4090/5090 级显卡 |
