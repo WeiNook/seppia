@@ -173,12 +173,25 @@ jobs:
 
           $zip = Join-Path (Resolve-Path $env:PACKAGE_DIR) "seppia-windows-x86_64-cu131.zip"
           $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+
+          # Ship the offline runbook + launcher inside the zip so an air-gapped
+          # host gets the instructions with the binary.
+          $extras = @()
+          foreach ($doc in @("DEPLOY-OFFLINE-WINDOWS.md", "start-seppia.cmd")) {
+            $src = Join-Path $env:PACKAGE_DIR $doc
+            if (Test-Path $src) {
+              Copy-Item $src "stage\$doc" -Force
+              $extras += $doc
+            }
+          }
+
           Push-Location stage
           try {
             if (Test-Path $sevenZip) {
-              & $sevenZip a -tzip -mx=5 $zip bin LICENSE THIRD_PARTY_NOTICES.txt | Out-Null
+              & $sevenZip a -tzip -mx=5 $zip bin LICENSE THIRD_PARTY_NOTICES.txt @extras | Out-Null
             } else {
-              Compress-Archive -Path bin, LICENSE, THIRD_PARTY_NOTICES.txt -DestinationPath $zip -Force
+              Compress-Archive -Path (@("bin", "LICENSE", "THIRD_PARTY_NOTICES.txt") + $extras) `
+                -DestinationPath $zip -Force
             }
           } finally {
             Pop-Location

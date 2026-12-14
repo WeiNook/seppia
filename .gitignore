@@ -14,8 +14,12 @@ work/
 results/*/*.log
 results/S0-01/ingine_draft_shortlist.bin
 .env
-# CUDA 13.1 packaging: only the Dockerfile and notes are tracked, build outputs are not.
+# CUDA 13.1 packaging: only sources/notes are tracked, build outputs are not.
 /package/*
 !/package/Dockerfile
 !/package/README.md
+!/package/DEPLOY-OFFLINE-WINDOWS.md
+!/package/start-seppia.cmd
 
+# local assistant/workspace state
+.workbuddy/
