@@ -1,0 +1,222 @@
+# seppia 离线部署手册（Windows / 无互联网）
+
+> 目标机器：Windows 10/11 或 Server 2019+ x86_64，NVIDIA GPU（`sm_86`/`sm_89`/`sm_120`），
+> 已放好 `seppia-windows-x86_64-cu131.zip` 与模型文件，全程不需要外网。
+> 命令在 PowerShell 或 cmd 里都能执行；标注 `cmd` 的段落请在 cmd.exe 中运行。
+
+## 0. 前置条件（3 分钟自检）
+
+```powershell
+nvidia-smi                                                    # 驱动与显卡
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+Test-Path C:\Windows\System32\msvcp140.dll                    # VC++ 运行库
+Test-Path C:\Windows\System32\vcruntime140.dll
+Test-Path C:\Windows\System32\vcruntime140_1.dll
+Get-PSDrive D | Select-Object Used,Free
+```
+
+| 检查项 | 要求 | 不满足时 |
+|---|---|---|
+| 驱动 | R580+ / CUDA 13.x | 装内网分发的 NVIDIA 驱动；低版本驱动加载 cu131 包会报 driver 版本错误 |
+| GPU 架构 | `sm_86`(3090) / `sm_89`(4090) / `sm_120`(5090) | 其他架构（T4 `sm_75`、P100 `sm_60`）不在本 fatbin 内，跑不了 |
+| VC++ 2015-2022 x64 | 三个 DLL 存在 | 内网分发 `vc_redist.x64.exe`；或把 `msvcp140.dll`/`vcruntime140.dll`/`vcruntime140_1.dll`/`concrt140.dll` 拷进 `bin\`（app-local） |
+| 磁盘 | ≥ 40 GB 余量 | 换盘（模型 31 GB + 日志/KV） |
+| 内存 | ≥ 32 GB，建议 64 GB | PLE n-gram 表 11 GB 走 host RAM mmap，pinned KV 也要内存 |
+
+**不需要**安装 CUDA Toolkit：`cudart64_13.dll`、`cublasLt64_13.dll` 已随包。
+本程序**不发起任何网络请求**，内网可用；不需要 .NET、不需要 PowerShell 执行策略。
+
+## 1. 部署程序
+
+```powershell
+Expand-Archive -Path .\seppia-windows-x86_64-cu131.zip -DestinationPath D:\seppia -Force
+cd D:\seppia
+
+# 应包含 bin\seppia.exe、bin\cudart64_13.dll、bin\cublasLt64_13.dll、LICENSE、THIRD_PARTY_NOTICES.txt
+Get-ChildItem -Recurse | Select-Object FullName,Length
+
+# 冒烟三步
+.\bin\seppia.exe --version
+.\bin\seppia.exe --help
+.\bin\seppia.exe doctor
+```
+
+`doctor` 里这两行是**预期值**，不是错误：
+
+```text
+build
+  cuda_toolkit   13.1
+  l2_hints       off (built with CUDA 13.1, needs 13.4+)
+```
+
+`l2_hints` 被编译期关闭是因为 CUDA 13.1 的 ptxas 有 `cache_hint` 操作数未初始化的缺陷，
+对 4K 上下文解码约 2–3% 影响、长上下文趋近 0，功能不受影响。想要 L2 hints 得用 `cu134` 包（需要 13.4 工具链）。
+
+## 2. 放置模型文件
+
+### 2.1 Qwen4-35B-A3B（GGUF，推荐）
+
+```
+D:\models\Qwen4-35B-A3B\
+├─ UD-IQ4_XS\
+│  ├─ Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf     <- 传给 seppia 的是这一片
+│  └─ Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf     <- PLE n-gram 表，11 GB
+└─ DFlash2\                                           <- 可选：投机解码草稿模型
+```
+
+规则（`src/core/host/checkpoint.cpp` 的实际逻辑）：
+
+- 第二片**必须同目录**，且保持 `-0000N-of-0000M.gguf` 命名，程序才会自动发现；
+- 命名被改过 → 用 `--ple-path <第二片路径>`；
+- drafter 默认在 `<模型目录>/dflash2` 或 `<模型路径>-DFlash2` 查找，也可 `--drafter-path`；
+- 视觉要 `mmproj-*.gguf`，用 `--vision <path>`（别名 `--mmproj`）。
+
+### 2.2 其他形态
+
+| 形态 | 必须具备 | 启动传什么 |
+|---|---|---|
+| Safetensors 目录 | `config.json`、`tokenizer.json`、`chat_template.jinja`、`model-*.safetensors`（`mtp.safetensors` 可选） | 传**目录** |
+| 单个 GGUF | 一个 `.gguf` | 传文件 |
+| 分片 GGUF | 见 2.1 | 传第 1 片 |
+
+### 2.3 落地校验
+
+```powershell
+Get-ChildItem D:\models\Qwen4-35B-A3B -Recurse | Select-Object Name,Length
+Get-FileHash D:\models\Qwen4-35B-A3B\UD-IQ4_XS\*.gguf -Algorithm SHA256
+
+# 让 seppia 自己检查模型 sidecar
+D:\seppia\bin\seppia.exe doctor "D:\models\Qwen4-35B-A3B\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+```
+
+## 3. 前台试跑（第一次务必这样做）
+
+```powershell
+D:\seppia\bin\seppia.exe serve `
+  "D:\models\Qwen4-35B-A3B\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" `
+  --host 0.0.0.0 --port 8003 --ctx 32768 --drafter mtp
+```
+
+常见变体：
+
+| 场景 | 追加参数 |
+|---|---|
+| 12 / 16 GB 显存 | `--vram-budget 12gb`（专家溢出到 pinned host RAM） |
+| 长上下文 64K+ | `--quant kv=seal2`（默认 KV 是 fp8/int8，1M 放不下） |
+| 指定显卡 | `--device 1` |
+| 固定模型名 | `--model-id qwen4-35b` |
+| 加鉴权 | `--api-key-file D:\seppia\api.key`（内容就是 key，客户端带 `Authorization: Bearer <key>`） |
+| 无 DFlash2 / 不要投机 | `--drafter none` |
+
+启动成功会打印 `listening on http://0.0.0.0:8003`（首次加载含 mmap、预热、CUDA Graph 捕获，几十秒到几分钟）。
+
+验证：
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8003/health
+Invoke-RestMethod http://127.0.0.1:8003/v1/models
+Invoke-RestMethod http://<本机IP>:8003/health      # 从内网其他机器
+# 浏览器打开 http://<本机IP>:8003 是内置聊天 UI
+```
+
+> 绑 `0.0.0.0` 又没设 `--api-key` 时，日志会警告“任何能访问该端口的人都能消耗这张 GPU”。
+> 内网也建议开鉴权。
+
+放行端口（管理员 PowerShell，一次性）：
+
+```powershell
+New-NetFirewallRule -DisplayName "seppia 8003" -Direction Inbound -Protocol TCP -LocalPort 8003 -Action Allow
+```
+
+## 4. 常驻运行（开机自启）
+
+随包的 `start-seppia.cmd` 负责拼参数并把输出写进 `logs\seppia.log`（系统级重定向，日志干净）。
+它接受 1 个参数：模型路径；其余用环境变量控制。
+
+```powershell
+# 试跑
+D:\seppia\start-seppia.cmd "D:\models\Qwen4-35B-A3B\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+```
+
+可覆盖的环境变量（PowerShell 用 `$env:`，cmd 用 `set`）：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `SEPPIA_HOST` | `0.0.0.0` | 绑定地址，只本机用就设 `127.0.0.1` |
+| `SEPPIA_PORT` | `8003` | 端口 |
+| `SEPPIA_CTX` | `32768` | 上下文，可写 `auto` |
+| `SEPPIA_EXTRA` | 空 | 追加任意参数，如 `--drafter mtp --quant kv=seal2 --vram-budget 12gb --api-key-file D:\seppia\api.key` |
+
+```powershell
+# 例：带 drafter + KV 压缩 + 鉴权
+cmd /c 'set SEPPIA_EXTRA=--drafter mtp --quant kv=seal2 --api-key-file D:\seppia\api.key && D:\seppia\start-seppia.cmd "D:\models\...\00001-of-00002.gguf"'
+
+# 或写成机器级环境变量（SYSTEM 账户的计划任务也能读到）
+[Environment]::SetEnvironmentVariable('SEPPIA_EXTRA','--drafter mtp --quant kv=seal2','Machine')
+```
+
+注册开机任务（SYSTEM 账户，不依赖谁登录）：
+
+```powershell
+$model = 'D:\models\Qwen4-35B-A3B\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf'
+$action  = New-ScheduledTaskAction -Execute 'cmd.exe' `
+  -Argument ('/c "D:\seppia\start-seppia.cmd" "' + $model + '"') `
+  -WorkingDirectory 'D:\seppia'
+$trigger = New-ScheduledTaskTrigger -AtStartup
+$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+Register-ScheduledTask -TaskName 'seppia' -Action $action -Trigger $trigger -Principal $principal `
+  -Description 'seppia OpenAI-compatible server' -Force
+
+Start-ScheduledTask -TaskName 'seppia'
+Get-Content D:\seppia\logs\seppia.log -Tail 40 -Wait
+```
+
+停止 / 重启：
+
+```powershell
+Stop-ScheduledTask -TaskName 'seppia'
+taskkill /IM seppia.exe /F
+# 重启
+Start-ScheduledTask -TaskName 'seppia'
+```
+
+日志：
+
+- 文件：`D:\seppia\logs\seppia.log`（单文件，启动时把上一次运行轮转为 `seppia.prev.log`）
+- 接口：`GET /v1/logs` 返回最近 200 条（含时间、级别），`GET /v1/stats` 返回实时吞吐/显存
+- 每次请求结束会有一行 `[seppia:perf] decode_graph=... l2_hints=OFF(...) ... tok/s`
+
+## 5. 客户端接入
+
+| 客户端 | 配置 |
+|---|---|
+| OpenAI SDK / 兼容工具 | `base_url = http://<IP>:8003/v1`，`api_key` 填设置的 key（未开鉴权则任意非空） |
+| Anthropic SDK / Claude Code | `base_url = http://<IP>:8003`，走 `/v1/messages` |
+| 浏览器 | `http://<IP>:8003` 内置聊天 UI |
+| 监控 | `GET /health`、`GET /v1/stats`、`GET /v1/logs` |
+
+内网客户端要装 SDK 时同样需要离线安装包，与本程序无关。
+
+## 6. 故障排查
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `0xc000007b` 或提示缺 `msvcp140.dll` | 缺 VC++ 2015-2022 x64 | 装 `vc_redist.x64.exe`，或把 CRT DLL 拷进 `bin\` |
+| 提示找不到 `cublas64_13.dll` | `cublasLt` 的间接依赖未随包 | 从任意 CUDA 13.1 安装目录拷贝 `cublas64_13.dll` 到 `D:\seppia\bin\` |
+| `cudaErrorInsufficientDriver` / driver 版本不足 | 驱动 < R580 | 升级到 CUDA 13.x 驱动 |
+| `no kernel image is available` | 显卡架构不在 fatbin | 换 3090/4090/5090 级显卡 |
+| 加载到一半 `out of memory` | 显存不足 | 降 `--ctx`；12/16 GB 加 `--vram-budget`；长上下文加 `--quant kv=seal2` |
+| 端口占用 | 已有实例 | `netstat -ano \| findstr :8003` → `taskkill /PID <pid> /F` |
+| 模型加载报缺文件 | 分片命名/路径不对 | 保持 `-0000N-of-0000M.gguf` 命名，或用 `--ple-path` |
+| 内网访问不了 | 绑定/防火墙 | `--host 0.0.0.0`、放行 TCP 8003、确认同网段 |
+| 日志里 `l2_hints=OFF(...)` | CUDA 13.1 的预期行为 | 无需处理（要开启只能换 cu134 包） |
+
+## 7. 依赖自检（怀疑 DLL 缺失时）
+
+```powershell
+# 清掉 PATH 里的 CUDA 目录，模拟“干净机器”后运行
+$env:PATH = (($env:PATH -split ';') | Where-Object { $_ -notmatch 'NVIDIA GPU Computing Toolkit' }) -join ';'
+D:\seppia\bin\seppia.exe --help
+```
+
+有 VS 的机器还可以用 `dumpbin /dependents D:\seppia\bin\seppia.exe` 列出直接依赖。

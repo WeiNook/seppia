@@ -5,6 +5,8 @@ Everything in this folder builds the **CUDA 13.1** variant of seppia:
 | file | what it is |
 | --- | --- |
 | `Dockerfile` | multi-stage Linux image: CUDA 13.1 devel build stage + CUDA 13.1 runtime stage |
+| `DEPLOY-OFFLINE-WINDOWS.md` | 离线 Windows 部署手册：前置检查、模型摆放、启动参数、计划任务、排错 |
+| `start-seppia.cmd` | Windows 启动器：拼参数、写 `logs\seppia.log`、启动时轮转上一次日志 |
 | `README.md` | this file |
 | *build outputs* | produced by the workflow on the runner (`package/*` is git-ignored) |
 
