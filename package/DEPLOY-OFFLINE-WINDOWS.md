@@ -115,6 +115,33 @@ D:\seppia\bin\seppia.exe serve `
 
 启动成功会打印 `listening on http://0.0.0.0:8003`（首次加载含 mmap、预热、CUDA Graph 捕获，几十秒到几分钟）。
 
+### 采样默认值：只有两项需要补
+
+模型以 `.gguf` **文件**形式传入时，`generation_defaults()` 不会读 `generation_config.json`（`serve.cpp:72` 只在
+MODEL 是目录时才读），所以走的是内置默认值（`include/seppia/engine.h:49`）：
+
+| 参数 | 内置默认 | Qwen 官方思考模式 | 是否需要设 |
+|---|---|---|---|
+| temperature | 1.0 | 1.0 | 否 |
+| top_p | **1.0** | 0.95 | **是** |
+| top_k | **关** | 20 | **是** |
+| min_p | 0.0 | 0.0 | 否 |
+| presence_penalty | 0.0 | 0.0 | 否 |
+| repetition_penalty | 1.0 | 1.0 | 否 |
+
+服务端一次设好、全客户端生效（单请求里再传会覆盖它）：
+
+```powershell
+... serve "<模型>" --top-p 0.95 --top-k 20
+```
+
+思考模式本身**默认就是开的**（`ChatOptions::enable_thinking = true`）；要关掉按客户端分别在
+`chat_template_kwargs.enable_thinking:false`（OpenAI 路由）、`thinking`（Anthropic 路由）或
+`reasoning_effort:"none"`（`/v1/responses`）里传。
+
+> 注意：`temperature` 越高，DFlash2 的草稿接受率越低。按官方 1.0 跑时 `accept` 只有 1~2 是正常的；
+> 想要吞吐就把温度降到 0.6~0.8 再看 `accept` 是否回升。
+
 验证：
 
 ```powershell
