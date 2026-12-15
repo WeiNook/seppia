@@ -253,3 +253,41 @@ D:\seppia\bin\seppia.exe --help
 ```
 
 有 VS 的机器还可以用 `dumpbin /dependents D:\seppia\bin\seppia.exe` 列出直接依赖。
+
+## 8. 多会话 KV 缓存（切换会话不重算 prefill）
+
+默认开启（`HostMode::auto_size`）。当前会话状态只驻留 VRAM；另一个会话的 prompt 到来时，
+程序先把当前会话的 checkpoint 落进 host RAM 池（pinned slab，LRU 淘汰），再按前缀匹配恢复目标会话，
+日志表现为 `reuse=parked reused=N`（同会话继续聊是 `reuse=extend`）。
+
+容量 = `host 池预算 ÷ 单会话快照`。自动预算（`src/tier/cuda/make.cpp:98`）：
+
+```
+min( max(2 × 满窗口快照, min(RAM/4, 32GiB) − 已 pinned),
+     RAM/2 − 已 pinned,
+     可用 RAM − 2GiB )
+```
+
+“已 pinned”在模型加载完成之后统计，**默认包含 MoE 专家副本（约 19 GiB）**，会把预算压到 ~1 GiB，
+只够放 1~2 个 32K 会话——这就是多会话切换会反复 prefill 的原因。
+
+```powershell
+# 释放 19 GiB pinned 后 auto 自动放大，或直接写死
+--moe-host-mb off --kv-host-budget 16gb
+# 可选：RAM 池满后 LRU 溢出到 NVMe，切回旧会话从盘恢复而不是重算
+--kv-disk D:\seppia-kv --kv-disk-budget 100gb
+```
+
+单个 32K 会话（fp8 KV，16 KiB/token）≈ 512 MiB；16 GiB 预算 ≈ 32 个 32K 会话或 128 个 8K 会话。
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8003/v1/stats | Select-Object -ExpandProperty parking
+# host: { slots_used, used_bytes, budget_bytes }   disk: 同结构或 null
+```
+
+注意：
+
+- 命中要求 parked 的 token 序列是新 prompt 的**完整前缀**；system prompt、工具列表、注入的时间戳一变，前缀分叉就退回 prefill。
+- 同一会话再次 park 更长的前缀时，旧的短快照会被标记 superseded 自动剔除（`slab.cpp:65`），不会重复占池。
+- 每次切换都先 park 当前会话再 restore 目标会话，是几百 MB 级显存↔内存拷贝，远比重算 prefill 便宜。
+- 固定预算在启动时一次性 `cuda::try_pin(budget)`；auto 分配失败会降级并在 `[seppia:perf:warn]` 里 note `tier_host_disabled`。
