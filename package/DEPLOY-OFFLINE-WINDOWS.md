@@ -107,13 +107,28 @@ D:\seppia\bin\seppia.exe serve `
 | 场景 | 追加参数 |
 |---|---|
 | 12 / 16 GB 显存 | `--vram-budget 12gb`（专家溢出到 pinned host RAM） |
-| 长上下文 64K+ | `--quant kv=seal2`（默认 KV 是 fp8/int8，1M 放不下） |
+| 长上下文 64K+ | `--quant kv=seal2`（16 GB 卡默认已是 seal2，见下） |
 | 指定显卡 | `--device 1` |
 | 固定模型名 | `--model-id qwen4-35b` |
 | 加鉴权 | `--api-key-file D:\seppia\api.key`（内容就是 key，客户端带 `Authorization: Bearer <key>`） |
 | 无 DFlash2 / 不要投机 | `--drafter none` |
 
 启动成功会打印 `listening on http://0.0.0.0:8003`（首次加载含 mmap、预热、CUDA Graph 捕获，几十秒到几分钟）。
+
+### 默认 KV 格式不是“永远 int8”
+
+| 机器 | 最终 kv 格式 | 来源 |
+|---|---|---|
+| RTX 3090 / 4090（20–28 GiB，命中预设） | `k8v4` | `build_preset(rtx_3090/rtx_4090)` |
+| RTX 5090（≥28 GiB，命中预设） | `fp8` | `build_preset(rtx_5090)` |
+| 其他卡且 `vram_budget ≥ 20 GiB` | `int8`（无 FP8）或 `fp8` | `auto_pick` ≥30 GiB 分支 |
+| **其他卡且预算 < 20 GiB（如 A4000 16 GB）** | **`seal2`** | `auto_pick` 先给 `k8v4`，随后 `resolve_options()` 的 `is_tight`（`options.cpp:314`）覆盖成 `seal2` |
+
+`is_tight` 的判定是 `有效预算 = 可用显存 − 512 MiB < 20 GiB`，且只在用户没显式给 `--quant kv=` 时生效；
+同一分支还会强制 `embed_host=true`。A4000 不命中任何命名预设（48 SM、16 GiB），走的就是最后一行。
+
+确认运行值：日志 `[seppia:perf] ... kv_format=seal2`，或 `GET /v1/stats` 的 `.kv.format`。
+要改回 8-bit 用 `--quant kv=int8`（或环境变量 `SEPPIA_KV=int8`），`auto_fit` 会自动按新格式重算上下文上限。
 
 ### 采样默认值：只有两项需要补
 
