@@ -108,6 +108,7 @@ docker build -f package/Dockerfile --build-arg SEPPIA_VERSION=0.8.5 -t seppia:cu
 - Sampling defaults now also read GGUF `general.sampling.*` metadata; check the startup line `sampling defaults [...]`. If it still shows `top_p=1 top_k=0`, add `--top-p 0.95 --top-k 20` for the official Qwen thinking recipe.
 - `doctor --json` exits `1` on a machine with no visible GPU (still prints the full JSON); `0` when healthy.
 - New KV formats for Qwen4: `seal42` and `seal3` (both ~3.4 bit, between `seal4` at 4.41 bit and `seal2` at 2.41 bit); `--moe-host-mb` has a new canonical name `--moe-host-budget` (old flag still accepted).
+- **Local CUDA 13.1 compat patch**: `src/kernels/common/arch.cuh` now enables the `cvt.rn.bf16x2.e2m1x2` Blackwell conversion only on CUDA **13.2+** (upstream gated it at 13.1, but 13.1.1 ptxas rejects it with `Unexpected instruction types specified for 'cvt'`). On 13.1 the build uses the existing `cvt.rn.f16x2.e2m1x2` fallback path instead.
 
 ## Rebuilding the Windows package locally
 

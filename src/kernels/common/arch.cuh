@@ -16,7 +16,7 @@
 #endif
 
 #if SEPPIA_HAS_BLACKWELL_CVT && defined(__CUDACC_VER_MAJOR__) &&                                  \
-    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 1))
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
 #define SEPPIA_HAS_BLACKWELL_E2M1_BF16_CVT 1
 #else
 #define SEPPIA_HAS_BLACKWELL_E2M1_BF16_CVT 0

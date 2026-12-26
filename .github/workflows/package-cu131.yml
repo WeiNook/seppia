@@ -531,4 +531,4 @@ jobs:
 
             The `docker load`-able image archive (`seppia-linux-docker-cu131-v*.tar.gz`, > 2 GiB, over GitHub's per-asset limit) is attached to the same workflow run as the **`seppia-cu131-package`** artifact, or pushed to GHCR when the `push_ghcr` input is used (`ghcr.io/<owner>/<repo>:cu131-v<version>` and `:cu131`).
 
-            Built with CUDA 13.1.1. `L2::cache_hint` stays compiled out (seppia enables it from CUDA 13.4+), so the `cu134` build is still the faster option on a 13.4-capable toolchain.
+            Built with CUDA 13.1.1, including a local compatibility fix: `cvt.rn.bf16x2.e2m1x2` is enabled only on CUDA 13.2+ (`src/kernels/common/arch.cuh`); 13.1.1 ptxas rejects it, so the 13.1 build uses the `f16x2` fallback path. `L2::cache_hint` stays compiled out (seppia enables it from CUDA 13.4+), so the `cu134` build is still the faster option on a 13.4-capable toolchain.
