@@ -17,7 +17,9 @@ results/S0-01/ingine_draft_shortlist.bin
 # CUDA 13.1 packaging: only sources/notes are tracked, build outputs are not.
 /package/*
 !/package/Dockerfile
+!/package/Dockerfile.build
 !/package/README.md
+!/package/BUILD-ENV.md
 !/package/DEPLOY-OFFLINE-WINDOWS.md
 !/package/start-seppia.cmd
 

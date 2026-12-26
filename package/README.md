@@ -6,6 +6,8 @@ workflow reads the version from `include/seppia/types.h` and stamps it into ever
 | file | what it is |
 | --- | --- |
 | `Dockerfile` | multi-stage Linux image: CUDA 13.1 devel build stage + CUDA 13.1 runtime stage |
+| `Dockerfile.build` | offline **build-environment** image (CUDA 13.1 devel + GCC/CMake/Ninja, shareable with Strata builds) |
+| `BUILD-ENV.md` | seppia vs Strata 编译环境对比、复用结论、编译环境镜像的导出与内网使用步骤 |
 | `DEPLOY-OFFLINE-WINDOWS.md` | 离线 Windows 部署手册：前置检查、模型摆放、启动参数、计划任务、排错 |
 | `start-seppia.cmd` | Windows 启动器：拼参数、写 `logs\seppia.log`、启动时轮转上一次日志 |
 | `README.md` | this file |

@@ -1,0 +1,58 @@
+# seppia offline build-environment image (Linux x86_64, CUDA 13.1).
+#
+# Contains everything needed to configure/compile/install seppia with no network:
+#   base  nvidia/cuda:13.1.0-devel-ubuntu24.04  (nvcc 13.1, cudart/cublas/cublasLt headers + libs)
+#   tools GCC 13 (build-essential), CMake 3.28.3, Ninja, pkg-config, git, ca-certificates
+#   extra python3/venv/pip, unzip, libgomp1, libatomic1 (shared with the Strata build)
+#
+# Build on an internet-connected machine and ship the saved image to the intranet:
+#   docker build -f package/Dockerfile.build -t seppia-build:cu131 .
+#   docker save seppia-build:cu131 | gzip -1 > seppia-build-cu131.tar.gz
+#
+# In the intranet (no network, no GPU needed to compile):
+#   docker load -i seppia-build-cu131.tar.gz
+#   docker run --rm -it -v /path/to/seppia:/src -w /src seppia-build:cu131 bash
+#   (build commands: package/BUILD-ENV.md)
+#
+# Build args:
+#   CUDA_VERSION  CUDA devel tag prefix (default 13.1.0)
+#   CUDA_OS       base flavour         (default ubuntu24.04)
+
+ARG CUDA_VERSION=13.1.0
+ARG CUDA_OS=ubuntu24.04
+
+FROM nvidia/cuda:${CUDA_VERSION}-devel-${CUDA_OS}
+
+ARG CUDA_VERSION=13.1.0
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CUDA_HOME=/usr/local/cuda \
+    CUDACXX=/usr/local/cuda/bin/nvcc \
+    PATH=/usr/local/cuda/bin:${PATH}
+
+# seppia needs: build-essential, cmake >= 3.28, ninja-build, pkg-config, git, ca-certificates.
+# Strata's source build additionally wants python3 + venv + pip, unzip, libgomp1, libatomic1;
+# they are small and baked in so one image can serve both projects.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential \
+      cmake \
+      ninja-build \
+      pkg-config \
+      git \
+      ca-certificates \
+      python3 \
+      python3-venv \
+      python3-pip \
+      unzip \
+      libgomp1 \
+      libatomic1 \
+ && rm -rf /var/lib/apt/lists/*
+
+LABEL org.opencontainers.image.title="seppia build environment" \
+      org.opencontainers.image.description="CUDA ${CUDA_VERSION} devel-ubuntu24.04 + GCC 13 / CMake / Ninja toolchain for offline seppia builds" \
+      org.opencontainers.image.source="https://github.com/WeiNook/seppia" \
+      org.opencontainers.image.licenses="BUSL-1.1"
+
+WORKDIR /src
+CMD ["bash"]
