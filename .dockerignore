@@ -2,6 +2,10 @@
 .git
 .gitignore
 .github
+.workbuddy
+deploy
+docs
+benchmark
 build
 build-cpu
 build-*
@@ -9,6 +13,9 @@ dist
 stage
 work
 results
+package/README.md
+package/DEPLOY-OFFLINE-WINDOWS.md
+package/start-seppia.cmd
 package/*.zip
 package/*.tar.gz
 package/*.txt

@@ -1,8 +1,10 @@
-# seppia 离线部署手册（Windows / 无互联网）
+# seppia 离线部署手册（Windows / 无互联网 / v0.8.5）
 
 > 目标机器：Windows 10/11 或 Server 2019+ x86_64，NVIDIA GPU（`sm_86`/`sm_89`/`sm_120`），
-> 已放好 `seppia-windows-x86_64-cu131.zip` 与模型文件，全程不需要外网。
+> 已放好 `seppia-windows-x86_64-cu131-v0.8.5.zip` 与模型文件，全程不需要外网。
 > 命令在 PowerShell 或 cmd 里都能执行；标注 `cmd` 的段落请在 cmd.exe 中运行。
+> 本版对应 seppia **v0.8.5**（`seppia.exe --version` 应打印 `seppia v0.8.5`）；
+> 相对 0.8.1 的参数变化见第 9 节。
 
 ## 0. 前置条件（3 分钟自检）
 
@@ -29,14 +31,15 @@ Get-PSDrive D | Select-Object Used,Free
 ## 1. 部署程序
 
 ```powershell
-Expand-Archive -Path .\seppia-windows-x86_64-cu131.zip -DestinationPath D:\seppia -Force
+Expand-Archive -Path .\seppia-windows-x86_64-cu131-v0.8.5.zip -DestinationPath D:\seppia -Force
 cd D:\seppia
 
 # 应包含 bin\seppia.exe、bin\cudart64_13.dll、bin\cublasLt64_13.dll、LICENSE、THIRD_PARTY_NOTICES.txt
+# 以及本手册 DEPLOY-OFFLINE-WINDOWS.md 和 start-seppia.cmd
 Get-ChildItem -Recurse | Select-Object FullName,Length
 
 # 冒烟三步
-.\bin\seppia.exe --version
+.\bin\seppia.exe --version        # 应输出 seppia v0.8.5
 .\bin\seppia.exe --help
 .\bin\seppia.exe doctor
 ```
@@ -64,7 +67,7 @@ D:\models\Qwen4-35B-A3B\
 └─ DFlash2\                                           <- 可选：投机解码草稿模型
 ```
 
-规则（`src/core/host/checkpoint.cpp` 的实际逻辑）：
+规则（`src/core/checkpoint.cpp` 的实际逻辑）：
 
 - 第二片**必须同目录**，且保持 `-0000N-of-0000M.gguf` 命名，程序才会自动发现；
 - 命名被改过 → 用 `--ple-path <第二片路径>`；
@@ -74,7 +77,8 @@ D:\models\Qwen4-35B-A3B\
   看到这个报错就去掉 `--ple-path`，用内联的那份；
 - 报错文本里的路径是 bundle 的主路径（第 1 片），**不代表第 1 片损坏**；
 - drafter 默认在 `<模型目录>/dflash2` 或 `<模型路径>-DFlash2` 查找，也可 `--drafter-path`；
-- 视觉要 `mmproj-*.gguf`，用 `--vision <path>`（别名 `--mmproj`）。
+- 视觉要 `mmproj-*.gguf`，**v0.8.5 起用 `--vision-path <path>`**（别名 `--mmproj`）。
+  `--vision` 现在是模式开关（`auto|on|off|resident|dynamic`），`--vision <xxx.gguf>` 仍兼容，但建议统一写 `--vision-path`。
 
 ### 2.2 其他形态
 
@@ -99,55 +103,69 @@ D:\seppia\bin\seppia.exe doctor "D:\models\Qwen4-35B-A3B\UD-IQ4_XS\Qwen4-35B-A3B
 ```powershell
 D:\seppia\bin\seppia.exe serve `
   "D:\models\Qwen4-35B-A3B\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" `
-  --host 0.0.0.0 --port 8003 --ctx 32768 --drafter mtp
+  --host 0.0.0.0 --port 8003 --ctx 32768 --drafter dflash2 `
+  --vision-path "D:\models\Qwen4-35B-A3B\UD-IQ4_XS\mmproj-BF16.gguf"
 ```
 
 常见变体：
 
 | 场景 | 追加参数 |
 |---|---|
-| 12 / 16 GB 显存 | `--vram-budget 12gb`（专家溢出到 pinned host RAM） |
-| 长上下文 64K+ | `--quant kv=seal2`（16 GB 卡默认已是 seal2，见下） |
+| 12 GB 显存 | `--vram-budget 12gb`（专家溢出到 pinned host RAM） |
+| 16 GB / 长上下文省显存 | `--quant kv=seal2`（或 `seal3`/`seal42`，见下） |
+| 有 dflash2 目录但不想用投机 | `--drafter none`（不传时自动发现 dflash2） |
+| 没有 dflash2、主分片带 native MTP | `--drafter mtp` |
+| 视觉塔不常驻显存（省显存） | `--vision dynamic`（默认按档位 resident） |
 | 指定显卡 | `--device 1` |
 | 固定模型名 | `--model-id qwen4-35b` |
 | 加鉴权 | `--api-key-file D:\seppia\api.key`（内容就是 key，客户端带 `Authorization: Bearer <key>`） |
-| 无 DFlash2 / 不要投机 | `--drafter none` |
 
 启动成功会打印 `listening on http://0.0.0.0:8003`（首次加载含 mmap、预热、CUDA Graph 捕获，几十秒到几分钟）。
 
-### 默认 KV 格式不是“永远 int8”
+### 默认 KV 格式（v0.8.5 有变化）
 
-| 机器 | 最终 kv 格式 | 来源 |
-|---|---|---|
-| RTX 3090 / 4090（20–28 GiB，命中预设） | `k8v4` | `build_preset(rtx_3090/rtx_4090)` |
-| RTX 5090（≥28 GiB，命中预设） | `fp8` | `build_preset(rtx_5090)` |
-| 其他卡且 `vram_budget ≥ 20 GiB` | `int8`（无 FP8）或 `fp8` | `auto_pick` ≥30 GiB 分支 |
-| **其他卡且预算 < 20 GiB（如 A4000 16 GB）** | **`seal2`** | `auto_pick` 先给 `k8v4`，随后 `resolve_options()` 的 `is_tight`（`options.cpp:314`）覆盖成 `seal2` |
+v0.8.5 起不再因为 16 GB 显存“紧”而自动把 KV 换成 `seal2`。Qwen4 的默认值按模型与显卡重新计算：
 
-`is_tight` 的判定是 `有效预算 = 可用显存 − 512 MiB < 20 GiB`，且只在用户没显式给 `--quant kv=` 时生效；
-同一分支还会强制 `embed_host=true`。A4000 不命中任何命名预设（48 SM、16 GiB），走的就是最后一行。
+| 机器 | 默认 kv 格式 |
+|---|---|
+| A4000 / 3090 等 `sm_86`（无 FP8 硬件） | **`int8`** |
+| 支持 FP8 的卡（`sm_89+`） | `fp8` |
+| 显式传 `--quant kv=...` | 以传入为准（`seal2` / `seal3` / `seal42` / `seal4` / `int8` / `fp8` / `bf16`） |
 
-确认运行值：日志 `[seppia:perf] ... kv_format=seal2`，或 `GET /v1/stats` 的 `.kv.format`。
-要改回 8-bit 用 `--quant kv=int8`（或环境变量 `SEPPIA_KV=int8`），`auto_fit` 会自动按新格式重算上下文上限。
+0.8.1 的“预算 < 20 GiB 自动强制 `seal2`”逻辑在 0.8.5 已随内存规划器重写而移除，所以 A4000 默认回到 `int8`；
+不显式指定时不会自动帮你省这份显存，16 GB 卡要自己加 `--quant kv=seal2`（或 `seal3`/`seal42`/`seal4`）。
 
-### 采样默认值：只有两项需要补
+Qwen4 在 0.8.5 可用 KV 格式：`bf16`、`fp8`、`int8`、`seal4`(4.41 bit)、`seal42`(3.41 bit)、
+`seal3`(3.41 bit)、`seal2`(2.41 bit)。`k8v4`/`int4` 等只适用于 Inkling-2-Mini。
 
-模型以 `.gguf` **文件**形式传入时，`generation_defaults()` 不会读 `generation_config.json`（`serve.cpp:72` 只在
-MODEL 是目录时才读），所以走的是内置默认值（`include/seppia/engine.h:49`）：
+- 想省显存给 MoE slots 或拉长上下文：`--quant kv=seal2`（最省）或 `seal3`/`seal42`（折中）；
+- 想要 8-bit 基线：`--quant kv=int8`；
+- `--ctx auto` 会按最终 KV 格式重新估算上下文上限。
+
+确认运行值：日志 `[seppia:perf] ... kv_format=...`，或 `GET /v1/stats` 的 `.kv.format`。
+
+### 采样默认值：看启动日志，通常补两项
+
+v0.8.5 的解析顺序：内置默认 → 模型自带（Safetensors 的 `generation_config.json`，或 GGUF 里的
+`general.sampling.*` 元数据）→ CLI 参数 → 请求字段。启动时日志会打印一行
+`sampling defaults [...]`，以那一行为准。
+
+内置默认仍是 `temperature=1.0`、`top_p=1.0`、`top_k=off(0)`；Qwen 官方思考模式要求：
 
 | 参数 | 内置默认 | Qwen 官方思考模式 | 是否需要设 |
 |---|---|---|---|
 | temperature | 1.0 | 1.0 | 否 |
 | top_p | **1.0** | 0.95 | **是** |
-| top_k | **关** | 20 | **是** |
+| top_k | **off** | 20 | **是** |
 | min_p | 0.0 | 0.0 | 否 |
 | presence_penalty | 0.0 | 0.0 | 否 |
 | repetition_penalty | 1.0 | 1.0 | 否 |
 
-服务端一次设好、全客户端生效（单请求里再传会覆盖它）：
+如果启动日志的 `sampling defaults` 里 `top_p` 仍是 1.0、`top_k` 仍是 0（unsloth GGUF 通常没带
+`general.sampling.*`），服务端一次设好、全客户端生效（单请求里再传会覆盖它）：
 
 ```powershell
-... serve "<模型>" --top-p 0.95 --top-k 20
+... serve "<模型>" --vision-path "<mmproj.gguf>" --top-p 0.95 --top-k 20
 ```
 
 思考模式本身**默认就是开的**（`ChatOptions::enable_thinking = true`）；要关掉按客户端分别在
@@ -253,11 +271,12 @@ Start-ScheduledTask -TaskName 'seppia'
 | 提示找不到 `cublas64_13.dll` | `cublasLt` 的间接依赖未随包 | 从任意 CUDA 13.1 安装目录拷贝 `cublas64_13.dll` 到 `D:\seppia\bin\` |
 | `cudaErrorInsufficientDriver` / driver 版本不足 | 驱动 < R580 | 升级到 CUDA 13.x 驱动 |
 | `no kernel image is available` | 显卡架构不在 fatbin | 换 3090/4090/5090 级显卡 |
-| 加载到一半 `out of memory` | 显存不足 | 降 `--ctx`；12/16 GB 加 `--vram-budget`；长上下文加 `--quant kv=seal2` |
+| 加载到一半 `out of memory` | 显存不足 | 降 `--ctx`；12 GB 卡加 `--vram-budget 12gb`；加 `--quant kv=seal2`（或 `seal3`）；视觉改 `--vision dynamic` |
 | 端口占用 | 已有实例 | `netstat -ano \| findstr :8003` → `taskkill /PID <pid> /F` |
 | 模型加载报缺文件 | 分片命名/路径不对 | 保持 `-0000N-of-0000M.gguf` 命名，或用 `--ple-path` |
 | 内网访问不了 | 绑定/防火墙 | `--host 0.0.0.0`、放行 TCP 8003、确认同网段 |
 | 日志里 `l2_hints=OFF(...)` | CUDA 13.1 的预期行为 | 无需处理（要开启只能换 cu134 包） |
+| 视觉权重报错/找不到 mmproj | 0.8.5 起 `--vision` 是模式开关 | 路径改用 `--vision-path <mmproj.gguf>`（别名 `--mmproj`） |
 
 ## 7. 依赖自检（怀疑 DLL 缺失时）
 
@@ -275,7 +294,7 @@ D:\seppia\bin\seppia.exe --help
 程序先把当前会话的 checkpoint 落进 host RAM 池（pinned slab，LRU 淘汰），再按前缀匹配恢复目标会话，
 日志表现为 `reuse=parked reused=N`（同会话继续聊是 `reuse=extend`）。
 
-容量 = `host 池预算 ÷ 单会话快照`。自动预算（`src/tier/cuda/make.cpp:98`）：
+容量 = `host 池预算 ÷ 单会话快照`。自动预算（`src/tier/budget.h` → `vram::auto_host_kv_budget_bytes`）：
 
 ```
 min( max(2 × 满窗口快照, min(RAM/4, 32GiB) − 已 pinned),
@@ -288,12 +307,13 @@ min( max(2 × 满窗口快照, min(RAM/4, 32GiB) − 已 pinned),
 
 ```powershell
 # 释放 19 GiB pinned 后 auto 自动放大，或直接写死
---moe-host-mb off --kv-host-budget 16gb
+--moe-host-budget off --kv-host-budget 16gb
+# （旧写法 --moe-host-mb off 仍兼容；两者等价）
 # 可选：RAM 池满后 LRU 溢出到 NVMe，切回旧会话从盘恢复而不是重算
 --kv-disk D:\seppia-kv --kv-disk-budget 100gb
 ```
 
-单个 32K 会话（fp8 KV，16 KiB/token）≈ 512 MiB；16 GiB 预算 ≈ 32 个 32K 会话或 128 个 8K 会话。
+单个 32K 会话（`int8` KV，约 16 KiB/token）≈ 512 MiB；16 GiB 预算 ≈ 32 个 32K 会话或 128 个 8K 会话。
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8003/v1/stats | Select-Object -ExpandProperty parking
@@ -303,6 +323,20 @@ Invoke-RestMethod http://127.0.0.1:8003/v1/stats | Select-Object -ExpandProperty
 注意：
 
 - 命中要求 parked 的 token 序列是新 prompt 的**完整前缀**；system prompt、工具列表、注入的时间戳一变，前缀分叉就退回 prefill。
-- 同一会话再次 park 更长的前缀时，旧的短快照会被标记 superseded 自动剔除（`slab.cpp:65`），不会重复占池。
+- 同一会话再次 park 更长的前缀时，旧的短快照会被标记 superseded 自动剔除，不会重复占池。
 - 每次切换都先 park 当前会话再 restore 目标会话，是几百 MB 级显存↔内存拷贝，远比重算 prefill 便宜。
 - 固定预算在启动时一次性 `cuda::try_pin(budget)`；auto 分配失败会降级并在 `[seppia:perf:warn]` 里 note `tier_host_disabled`。
+
+## 9. v0.8.5 相对 0.8.1 的变化（影响本机部署的部分）
+
+| 变化 | 影响 | 处理 |
+|---|---|---|
+| 默认 KV 不再因 16 GB 预算强制 `seal2` | A4000 默认回到 `int8`，多占约 0.7 GiB（100K 时） | 需要省显存就显式 `--quant kv=seal2` |
+| `--vision` 拆成模式开关 + `--vision-path` | 旧 `--vision <路径>` 仍兼容但不推荐 | 统一写 `--vision-path <mmproj.gguf>`；要省显存可 `--vision dynamic` |
+| 采样默认会读 GGUF `general.sampling.*` | 启动日志多一行 `sampling defaults [...]` | 以该行为准，缺 `top_p/top_k` 就补 `--top-p 0.95 --top-k 20` |
+| 新增 KV 格式 `seal42` / `seal3`（均约 3.4 bit） | `seal4` 与 `seal2` 之间的折中 | 显存卡在 `seal4` 放不下、`seal2` 又嫌质量低时试 `seal3` |
+| `--moe-host-mb` 更名 `--moe-host-budget` | 旧名仍可用 | 新脚本建议用 `--moe-host-budget` |
+| `doctor --json` 无 GPU 时退出码为 1 | 脚本里 `&&` 串联会中断 | 正常有卡机器退出码仍是 0 |
+| 新增 `--kv-idle-reclaim-ms`、`--profile` 等调优项 | 默认行为已自动管理 | 一般不用动 |
+
+完整的 0.8.5 参数表见仓库 `docs/CLI.md`；卡住时先看启动日志的 `[seppia:perf]` 行和 `/v1/stats`。

@@ -1,10 +1,11 @@
 name: Package CUDA 13.1 (Windows + Linux Docker)
 
-# Builds the cu131 deliverables and drops every artifact into ./package:
-#   package/seppia-windows-x86_64-cu131.zip      Windows x86_64 fatbin + CUDA 13.1 runtime DLLs
-#   package/seppia-linux-x86_64-cu131.tar.gz     Linux x86_64 fatbin extracted from the image
-#   package/seppia-linux-docker-cu131.tar.gz     `docker load`-able image archive
-#   package/SHA256SUMS.txt / MANIFEST.txt        checksums + build provenance
+# Builds the cu131 deliverables for the checked-out seppia version (currently 0.8.5)
+# and drops every artifact into ./package:
+#   package/seppia-windows-x86_64-cu131-v<ver>.zip       Windows x86_64 fatbin + CUDA 13.1 runtime DLLs
+#   package/seppia-linux-x86_64-cu131-v<ver>.tar.gz      Linux x86_64 fatbin extracted from the image
+#   package/seppia-linux-docker-cu131-v<ver>.tar.gz      `docker load`-able image archive (image tag seppia:cu131-v<ver>)
+#   package/SHA256SUMS.txt / MANIFEST.txt                checksums + build provenance
 #
 # Trigger manually from the Actions tab (Run workflow), or push a `v*-cu131` tag.
 
@@ -12,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       push_ghcr:
-        description: "Also push the image to GHCR (ghcr.io/<owner>/<repo>:cu131)"
+        description: "Also push the image to GHCR (ghcr.io/<owner>/<repo>:cu131 and :cu131-v<version>)"
         type: boolean
         default: false
       publish_release:
@@ -42,10 +43,19 @@ jobs:
   windows:
     name: Windows x86_64 package (CUDA 13.1)
     runs-on: windows-2022
-    timeout-minutes: 180
+    timeout-minutes: 240
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Resolve seppia version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/.*k_version = "\([^"]*\)".*/\1/p' include/seppia/types.h | head -n 1)
+          test -n "$version"
+          echo "SEPPIA_VERSION=$version" >> "$GITHUB_ENV"
+          echo "seppia version: $version"
 
       - name: Free runner disk space
         shell: pwsh
@@ -141,6 +151,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $ver = $env:SEPPIA_VERSION
           New-Item -ItemType Directory -Force -Path $env:PACKAGE_DIR | Out-Null
 
           cmake --install build --prefix stage
@@ -153,15 +164,31 @@ jobs:
             Copy-Item $src stage\bin\
           }
 
+          $versionText = (& .\stage\bin\seppia.exe --version 2>&1 | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $versionText -ne "seppia v$ver") {
+            throw "unexpected seppia.exe --version output: '$versionText' (expected 'seppia v$ver')"
+          }
+
           $help = (& .\stage\bin\seppia.exe --help 2>&1 | Out-String)
           if ($LASTEXITCODE -ne 0 -or $help -notmatch "usage:") {
             throw "seppia.exe --help failed (exit $LASTEXITCODE)"
           }
 
-          $doctorText = (& .\stage\bin\seppia.exe doctor --json 2>&1 | Out-String)
-          Write-Host $doctorText
-          if ($LASTEXITCODE -ne 0) { throw "seppia.exe doctor --json failed" }
-          $doctor = $doctorText | ConvertFrom-Json
+          # doctor exits 1 when there is no GPU on the runner; 0 and 1 are both
+          # expected here, anything else is a real failure. Read stdout only so
+          # stray stderr lines cannot break JSON parsing.
+          $doctorFile = Join-Path $env:PACKAGE_DIR "windows-doctor.json"
+          & .\stage\bin\seppia.exe doctor --json > $doctorFile 2> $null
+          $doctorRc = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
+          Write-Host "doctor exit: $doctorRc (0 or 1 expected without a GPU)"
+          if ($doctorRc -ne 0 -and $doctorRc -ne 1) {
+            throw "seppia.exe doctor --json failed unexpectedly (exit $doctorRc)"
+          }
+          $doctor = Get-Content $doctorFile -Raw | ConvertFrom-Json
+          if ($doctor.version -ne "$ver") {
+            throw "expected doctor version=$ver, got '$($doctor.version)'"
+          }
           if ($doctor.build.cuda_toolkit -ne "$env:CUDA_TOOLKIT") {
             throw "expected build.cuda_toolkit=$env:CUDA_TOOLKIT, got '$($doctor.build.cuda_toolkit)'"
           }
@@ -169,9 +196,10 @@ jobs:
           if ($doctor.build.l2_hints) {
             throw "expected build.l2_hints=false on CUDA 13.1 (L2 hints need 13.4+)"
           }
-          Write-Host "build.l2_hints_reason: $($doctor.build.l2_hints_reason)"
+          Write-Host "doctor version: $($doctor.version), cuda_toolkit: $($doctor.build.cuda_toolkit), l2_hints_reason: $($doctor.build.l2_hints_reason)"
 
-          $zip = Join-Path (Resolve-Path $env:PACKAGE_DIR) "seppia-windows-x86_64-cu131.zip"
+          $zipName = "seppia-windows-x86_64-cu131-v$ver.zip"
+          $zip = Join-Path (Resolve-Path $env:PACKAGE_DIR) $zipName
           $sevenZip = "C:\Program Files\7-Zip\7z.exe"
 
           # Ship the offline runbook + launcher inside the zip so an air-gapped
@@ -204,6 +232,10 @@ jobs:
           Remove-Item -Recurse -Force $verify -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $verify | Out-Null
           & tar.exe -xf $zip -C $verify
+          $zipVersion = (& "$verify\bin\seppia.exe" --version 2>&1 | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $zipVersion -ne "seppia v$ver") {
+            throw "packaged seppia.exe --version failed: '$zipVersion' (expected 'seppia v$ver')"
+          }
           $zipHelp = (& "$verify\bin\seppia.exe" --help 2>&1 | Out-String)
           if ($LASTEXITCODE -ne 0 -or $zipHelp -notmatch "usage:") {
             throw "packaged seppia.exe --help failed (exit $LASTEXITCODE)"
@@ -214,21 +246,22 @@ jobs:
 
           $manifest = @"
           seppia - Windows x86_64 package (CUDA 13.1 / cu131)
+          version:          $ver
           built:            $(Get-Date -Format o)
           commit:           $env:GITHUB_SHA
           run:              $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID
           cuda toolkit:     $($doctor.build.cuda_toolkit)
           l2_hints:         $($doctor.build.l2_hints) ($($doctor.build.l2_hints_reason))
           fatbin:           sm_86, sm_89, sm_120
-          archive:          seppia-windows-x86_64-cu131.zip
+          archive:          $zipName
           contents:         bin\seppia.exe, bin\cudart64_13.dll, bin\cublasLt64_13.dll,
-                            LICENSE, THIRD_PARTY_NOTICES.txt
+                            LICENSE, THIRD_PARTY_NOTICES.txt, DEPLOY-OFFLINE-WINDOWS.md, start-seppia.cmd
           driver:           NVIDIA R580+ (CUDA 13.x driver) recommended
           "@
           Set-Content -Path (Join-Path $env:PACKAGE_DIR "MANIFEST-windows-cu131.txt") -Value $manifest -Encoding utf8
 
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  seppia-windows-x86_64-cu131.zip" |
+          "$hash  $zipName" |
             Set-Content -Path (Join-Path $env:PACKAGE_DIR "SHA256SUMS-windows.txt") -Encoding ascii
 
           Get-ChildItem $env:PACKAGE_DIR | Select-Object Name, Length | Format-Table
@@ -244,10 +277,19 @@ jobs:
   linux-docker:
     name: Linux Docker image (CUDA 13.1 runtime)
     runs-on: ubuntu-22.04
-    timeout-minutes: 300
+    timeout-minutes: 360
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Resolve seppia version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/.*k_version = "\([^"]*\)".*/\1/p' include/seppia/types.h | head -n 1)
+          test -n "$version"
+          echo "SEPPIA_VERSION=$version" >> "$GITHUB_ENV"
+          echo "seppia version: $version"
 
       - name: Free runner disk space (image is ~3.4 GB compressed base + build tree)
         shell: bash
@@ -271,9 +313,10 @@ jobs:
           docker build \
             --file "${PACKAGE_DIR}/Dockerfile" \
             --build-arg CUDA_VERSION=13.1.0 \
+            --build-arg SEPPIA_VERSION="${SEPPIA_VERSION}" \
             --build-arg CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
+            --tag "seppia:${CUDA_TAG}-v${SEPPIA_VERSION}" \
             --tag "seppia:${CUDA_TAG}" \
-            --tag "seppia:${CUDA_TOOLKIT}" \
             .
           docker image ls seppia
 
@@ -282,21 +325,44 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "${PACKAGE_DIR}"
-          docker run --rm "seppia:${CUDA_TAG}" --version
-          docker run --rm "seppia:${CUDA_TAG}" --help | grep -q "usage:"
-          docker run --rm "seppia:${CUDA_TAG}" doctor --json | tee "${PACKAGE_DIR}/docker-doctor.json"
+          image="seppia:${CUDA_TAG}-v${SEPPIA_VERSION}"
+
+          version_out=$(docker run --rm "$image" --version)
+          echo "$version_out"
+          if [ "$version_out" != "seppia v${SEPPIA_VERSION}" ]; then
+            echo "ERROR: unexpected --version output, expected 'seppia v${SEPPIA_VERSION}'" >&2
+            exit 1
+          fi
+
+          help_out=$(docker run --rm "$image" --help)
+          grep -q "usage:" <<< "$help_out"
+
+          # doctor exits 1 when no GPU is visible (runner has none): 0 or 1 only.
+          set +e
+          docker run --rm "$image" doctor --json > "${PACKAGE_DIR}/docker-doctor.json"
+          doctor_rc=$?
+          set -e
+          echo "doctor exit: ${doctor_rc} (0 or 1 expected without a GPU)"
+          if [ "$doctor_rc" -ne 0 ] && [ "$doctor_rc" -ne 1 ]; then
+            echo "ERROR: seppia doctor --json failed unexpectedly (exit ${doctor_rc})" >&2
+            cat "${PACKAGE_DIR}/docker-doctor.json" >&2
+            exit 1
+          fi
+          grep -q "\"version\": \"${SEPPIA_VERSION}\"" "${PACKAGE_DIR}/docker-doctor.json"
           grep -q '"cuda_toolkit": "13.1"' "${PACKAGE_DIR}/docker-doctor.json"
           grep -q '"l2_hints": false' "${PACKAGE_DIR}/docker-doctor.json"
-          docker image inspect "seppia:${CUDA_TAG}" > "${PACKAGE_DIR}/docker-image-inspect.json"
+          docker image inspect "$image" > "${PACKAGE_DIR}/docker-image-inspect.json"
 
       - name: Export image archive and native Linux package
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "${PACKAGE_DIR}"
-          stage="${PACKAGE_DIR}/seppia-linux-x86_64-${CUDA_TAG}"
+          image="seppia:${CUDA_TAG}-v${SEPPIA_VERSION}"
+          stem="seppia-linux-x86_64-${CUDA_TAG}-v${SEPPIA_VERSION}"
+          stage="${PACKAGE_DIR}/${stem}"
 
-          container=$(docker create "seppia:${CUDA_TAG}")
+          container=$(docker create "$image")
           docker cp "${container}:/opt/seppia/." "${stage}/"
           # Bundle the CUDA 13 runtime pieces so the tarball only needs a driver
           # (same split as release.yml: cudart + cublasLt, no cublas).
@@ -305,14 +371,14 @@ jobs:
           docker cp -L "${container}:/usr/local/cuda/lib64/libcublasLt.so.13" "${stage}/lib/"
           docker rm "${container}" >/dev/null
 
-          tar -czf "${PACKAGE_DIR}/seppia-linux-x86_64-${CUDA_TAG}.tar.gz" \
-            -C "${PACKAGE_DIR}" "seppia-linux-x86_64-${CUDA_TAG}"
+          tar -czf "${PACKAGE_DIR}/${stem}.tar.gz" \
+            -C "${PACKAGE_DIR}" "${stem}"
           # List into a file instead of piping into `grep -q`: grep closes the
           # pipe on its first match, and under `pipefail` tar then dies with
           # "tar: stdout: write error".
-          tar -tzf "${PACKAGE_DIR}/seppia-linux-x86_64-${CUDA_TAG}.tar.gz" > "${stage}.list"
-          for entry in bin/seppia lib/libcudart.so.13 lib/libcublasLt.so.13 LICENSE; do
-            if ! grep -qx "seppia-linux-x86_64-${CUDA_TAG}/${entry}" "${stage}.list"; then
+          tar -tzf "${PACKAGE_DIR}/${stem}.tar.gz" > "${stage}.list"
+          for entry in bin/seppia lib/libcudart.so.13 lib/libcublasLt.so.13 LICENSE THIRD_PARTY_NOTICES.txt; do
+            if ! grep -qx "${stem}/${entry}" "${stage}.list"; then
               echo "ERROR: ${entry} missing from the tarball:" >&2
               cat "${stage}.list" >&2
               exit 1
@@ -323,10 +389,13 @@ jobs:
           # Drop the build cache before writing the multi-GB image archive.
           docker builder prune -af >/dev/null 2>&1 || true
           df -h / | tail -1
-          docker save "seppia:${CUDA_TAG}" | gzip -1 > "${PACKAGE_DIR}/seppia-linux-docker-${CUDA_TAG}.tar.gz"
+          docker_save="seppia-linux-docker-${CUDA_TAG}-v${SEPPIA_VERSION}.tar.gz"
+          docker save "$image" | gzip -1 > "${PACKAGE_DIR}/${docker_save}"
 
           {
             echo "seppia - Linux Docker image (CUDA 13.1 / ${CUDA_TAG})"
+            echo "version:          ${SEPPIA_VERSION}"
+            echo "image:            ${image} (alias: seppia:${CUDA_TAG})"
             echo "built:            $(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "commit:           ${GITHUB_SHA}"
             echo "run:              ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
@@ -334,8 +403,8 @@ jobs:
             echo "cuda toolkit:     13.1"
             echo "l2_hints:         false (needs CUDA 13.4+)"
             echo "fatbin:           sm_86, sm_89, sm_120"
-            echo "load:             docker load -i seppia-linux-docker-${CUDA_TAG}.tar.gz"
-            echo "run:              docker run --gpus all -p 8003:8003 seppia:${CUDA_TAG} serve MODEL --host 0.0.0.0 --port 8003"
+            echo "load:             docker load -i ${docker_save}"
+            echo "run:              docker run --gpus all -p 8003:8003 ${image} serve MODEL --host 0.0.0.0 --port 8003"
           } > "${PACKAGE_DIR}/MANIFEST-linux-docker-${CUDA_TAG}.txt"
 
           ls -lh "${PACKAGE_DIR}"
@@ -345,20 +414,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          image="ghcr.io/${GITHUB_REPOSITORY,,}:${CUDA_TAG}"
+          image="seppia:${CUDA_TAG}-v${SEPPIA_VERSION}"
+          registry="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "${{ secrets.GITHUB_TOKEN }}" |
             docker login ghcr.io --username "${{ github.actor }}" --password-stdin
-          docker tag "seppia:${CUDA_TAG}" "${image}"
-          docker push "${image}"
-          echo "Pushed \`${image}\`" >> "${GITHUB_STEP_SUMMARY}"
+          docker tag "$image" "${registry}:${CUDA_TAG}-v${SEPPIA_VERSION}"
+          docker tag "$image" "${registry}:${CUDA_TAG}"
+          docker push "${registry}:${CUDA_TAG}-v${SEPPIA_VERSION}"
+          docker push "${registry}:${CUDA_TAG}"
+          echo "Pushed \`${registry}:${CUDA_TAG}-v${SEPPIA_VERSION}\` and \`${registry}:${CUDA_TAG}\`" >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload Linux package
         uses: actions/upload-artifact@v4
         with:
           name: package-linux-docker-cu131
           path: |
-            package/seppia-linux-x86_64-cu131.tar.gz
-            package/seppia-linux-docker-cu131.tar.gz
+            package/seppia-linux-x86_64-cu131-v*.tar.gz
+            package/seppia-linux-docker-cu131-v*.tar.gz
             package/docker-image-inspect.json
             package/docker-doctor.json
             package/MANIFEST-linux-docker-cu131.txt
@@ -383,17 +455,23 @@ jobs:
           cd "${PACKAGE_DIR}"
           ls -lh
 
+          zipfile=$(ls seppia-windows-x86_64-cu131-v*.zip | head -n 1)
+          version="${zipfile#*-v}"
+          version="${version%.zip}"
+          echo "seppia version: ${version}"
+
           {
-            echo "seppia package - CUDA 13.1 (cu131)"
+            echo "seppia package - v${version} - CUDA 13.1 (cu131)"
+            echo "version:     ${version}"
             echo "commit:      ${GITHUB_SHA}"
             echo "ref:         ${GITHUB_REF}"
             echo "run:         ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
             echo "fatbin:      sm_86, sm_89, sm_120"
             echo "cuda:        13.1 (L2 cache hints compiled off - requires CUDA 13.4+)"
             echo
-            echo "windows:     seppia-windows-x86_64-cu131.zip (bin\\seppia.exe + cudart64_13.dll + cublasLt64_13.dll)"
-            echo "linux:       seppia-linux-x86_64-cu131.tar.gz (bin/seppia + lib/libcudart.so.13 + lib/libcublasLt.so.13 + LICENSE)"
-            echo "docker:      seppia-linux-docker-cu131.tar.gz (docker load, nvidia/cuda:13.1.0-runtime-ubuntu24.04)"
+            echo "windows:     seppia-windows-x86_64-cu131-v${version}.zip (bin\\seppia.exe + cudart64_13.dll + cublasLt64_13.dll + docs)"
+            echo "linux:       seppia-linux-x86_64-cu131-v${version}.tar.gz (bin/seppia + lib/libcudart.so.13 + lib/libcublasLt.so.13 + LICENSE)"
+            echo "docker:      seppia-linux-docker-cu131-v${version}.tar.gz (docker load -> seppia:cu131-v${version}, alias seppia:cu131)"
           } > MANIFEST.txt
 
           sha256sum * > SHA256SUMS.txt
@@ -403,8 +481,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          zipfile=$(ls "${PACKAGE_DIR}"/seppia-windows-x86_64-cu131-v*.zip | head -n 1)
+          version="${zipfile##*-v}"
+          version="${version%.zip}"
           {
-            echo "## seppia cu131 package"
+            echo "## seppia v${version} cu131 package"
             echo
             echo "| file | size |"
             echo "| --- | --- |"
@@ -430,10 +511,10 @@ jobs:
           fail_on_unmatched_files: false
           generate_release_notes: true
           body: |
-            ### seppia — CUDA 13.1 (`cu131`) package
+            ### seppia v${{ github.ref_name }} — CUDA 13.1 (`cu131`) package
 
-            - `seppia-windows-x86_64-cu131.zip` — Windows x86_64 fatbin (`sm_86`/`sm_89`/`sm_120`) with `cudart64_13.dll` and `cublasLt64_13.dll` bundled.
-            - `seppia-linux-x86_64-cu131.tar.gz` — Linux x86_64 fatbin (`sm_86`/`sm_89`/`sm_120`) with `libcudart.so.13` and `libcublasLt.so.13` bundled; needs only a CUDA 13.x driver.
-            - `seppia-linux-docker-cu131.tar.gz` — `docker load` this, then `docker run --gpus all -p 8003:8003 seppia:cu131 serve MODEL --host 0.0.0.0 --port 8003` (base `nvidia/cuda:13.1.0-runtime-ubuntu24.04`).
+            - `seppia-windows-x86_64-cu131-v*.zip` — Windows x86_64 fatbin (`sm_86`/`sm_89`/`sm_120`) with `cudart64_13.dll` and `cublasLt64_13.dll` bundled.
+            - `seppia-linux-x86_64-cu131-v*.tar.gz` — Linux x86_64 fatbin (`sm_86`/`sm_89`/`sm_120`) with `libcudart.so.13` and `libcublasLt.so.13` bundled; needs only a CUDA 13.x driver.
+            - `seppia-linux-docker-cu131-v*.tar.gz` — `docker load` this, gives `seppia:cu131-v<version>` (alias `seppia:cu131`); run with `docker run --gpus all -p 8003:8003 seppia:cu131-v<version> serve MODEL --host 0.0.0.0 --port 8003` (base `nvidia/cuda:13.1.0-runtime-ubuntu24.04`).
 
             Built with CUDA 13.1.1. `L2::cache_hint` stays compiled out (seppia enables it from CUDA 13.4+), so the `cu134` build is still the faster option on a 13.4-capable toolchain.
