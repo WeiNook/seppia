@@ -507,14 +507,28 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') && (inputs.publish_release || github.event_name == 'push')
         uses: softprops/action-gh-release@v2
         with:
-          files: package/*
-          fail_on_unmatched_files: false
+          # GitHub caps a release asset at 2 GiB; the docker image archive is
+          # bigger than that, so it stays in the `seppia-cu131-package` Actions
+          # artifact (or GHCR when push_ghcr is set).
+          files: |
+            package/seppia-windows-x86_64-cu131-v*.zip
+            package/seppia-linux-x86_64-cu131-v*.tar.gz
+            package/SHA256SUMS.txt
+            package/MANIFEST.txt
+            package/MANIFEST-windows-cu131.txt
+            package/MANIFEST-linux-docker-cu131.txt
+            package/windows-doctor.json
+            package/docker-doctor.json
+            package/docker-image-inspect.json
+          fail_on_unmatched_files: true
           generate_release_notes: true
           body: |
             ### seppia v${{ github.ref_name }} — CUDA 13.1 (`cu131`) package
 
-            - `seppia-windows-x86_64-cu131-v*.zip` — Windows x86_64 fatbin (`sm_86`/`sm_89`/`sm_120`) with `cudart64_13.dll` and `cublasLt64_13.dll` bundled.
+            - `seppia-windows-x86_64-cu131-v*.zip` — Windows x86_64 fatbin (`sm_86`/`sm_89`/`sm_120`) with `cudart64_13.dll` and `cublasLt64_13.dll` bundled, plus `DEPLOY-OFFLINE-WINDOWS.md` and `start-seppia.cmd`.
             - `seppia-linux-x86_64-cu131-v*.tar.gz` — Linux x86_64 fatbin (`sm_86`/`sm_89`/`sm_120`) with `libcudart.so.13` and `libcublasLt.so.13` bundled; needs only a CUDA 13.x driver.
-            - `seppia-linux-docker-cu131-v*.tar.gz` — `docker load` this, gives `seppia:cu131-v<version>` (alias `seppia:cu131`); run with `docker run --gpus all -p 8003:8003 seppia:cu131-v<version> serve MODEL --host 0.0.0.0 --port 8003` (base `nvidia/cuda:13.1.0-runtime-ubuntu24.04`).
+            - `SHA256SUMS.txt`, `MANIFEST*.txt`, `*-doctor.json`, `docker-image-inspect.json` — checksums and build provenance.
+
+            The `docker load`-able image archive (`seppia-linux-docker-cu131-v*.tar.gz`, > 2 GiB, over GitHub's per-asset limit) is attached to the same workflow run as the **`seppia-cu131-package`** artifact, or pushed to GHCR when the `push_ghcr` input is used (`ghcr.io/<owner>/<repo>:cu131-v<version>` and `:cu131`).
 
             Built with CUDA 13.1.1. `L2::cache_hint` stays compiled out (seppia enables it from CUDA 13.4+), so the `cu134` build is still the faster option on a 13.4-capable toolchain.

@@ -30,11 +30,13 @@ Pushing a `v*-cu131` tag runs it automatically and publishes a Release.
 | --- | --- |
 | `seppia-windows-x86_64-cu131-v0.8.5.zip` | `bin\seppia.exe` + `bin\cudart64_13.dll` + `bin\cublasLt64_13.dll`, `LICENSE`, `THIRD_PARTY_NOTICES.txt`, plus `DEPLOY-OFFLINE-WINDOWS.md` and `start-seppia.cmd` — same layout as the official release zip, so unzip into any directory and run `bin\seppia.exe` |
 | `seppia-linux-x86_64-cu131-v0.8.5.tar.gz` | install tree extracted from the image: `bin/seppia`, `lib/libcudart.so.13`, `lib/libcublasLt.so.13`, `LICENSE`, `THIRD_PARTY_NOTICES.txt`. RPATH is `$ORIGIN/../lib`, so it only needs a CUDA 13.x **driver** on the host |
-| `seppia-linux-docker-cu131-v0.8.5.tar.gz` | `docker load`-able image archive built from `package/Dockerfile`; loads as `seppia:cu131-v0.8.5` (alias `seppia:cu131`) |
+| `seppia-linux-docker-cu131-v0.8.5.tar.gz` | `docker load`-able image archive built from `package/Dockerfile`; loads as `seppia:cu131-v0.8.5` (alias `seppia:cu131`). **Over 2 GiB**, so it is not attached to the GitHub Release (2 GiB per-asset limit) — get it from the Actions artifact `seppia-cu131-package` or GHCR (`push_ghcr`) |
 | `docker-image-inspect.json`, `docker-doctor.json`, `windows-doctor.json` | image metadata + `seppia doctor --json` captured from the image and the staged Windows exe |
 | `SHA256SUMS.txt`, `MANIFEST.txt`, `MANIFEST-windows-cu131.txt`, `MANIFEST-linux-docker-cu131.txt` | checksums and build provenance |
 
-The combined artifact is named **`seppia-cu131-package`** on the run page; the same files are also attached to the Release when publishing.
+The combined artifact is named **`seppia-cu131-package`** on the run page. Pushing a tag matching `v*-cu131`
+(e.g. `v0.8.5-cu131`) runs the workflow and also publishes a GitHub Release with the Windows zip,
+the Linux native tarball, checksums and manifests (everything except the > 2 GiB Docker archive).
 
 ## Windows package
 
